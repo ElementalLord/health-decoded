@@ -1,6 +1,6 @@
 "use client";
 
-import { animate, stagger } from "animejs";
+import { animate, stagger, type JSAnimation } from "animejs";
 import { ArrowDown } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
@@ -98,36 +98,112 @@ const games: readonly Game[] = [
   },
 ];
 
+/** Stops every animation in the list, and forgets them. */
+function stopAll(running: JSAnimation[]) {
+  running.splice(0).forEach((animation) => animation.pause());
+}
+
 export function LandingGames({ demos }: { demos: Record<GameId, ReactNode> }) {
   const [openId, setOpenId] = useState<GameId | null>(null);
-  // The demo that is rendered; it lags behind `openId` while the panel closes.
+  // The demo that is actually on screen. During a swap it lags behind `openId` until the old demo
+  // has faded out, so the panel never shows two demos or an empty gap.
   const [shownId, setShownId] = useState<GameId | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const cardRefs = useRef<Partial<Record<GameId, HTMLButtonElement | null>>>({});
+  // The demo the visitor chose last, readable straight away so fast clicks never use stale state.
+  const targetRef = useRef<GameId | null>(null);
+  const shownRef = useRef<GameId | null>(null);
+  // Everything currently animating in the panel, so the next click can stop it before starting.
+  const running = useRef<JSAnimation[]>([]).current;
+  // The height the next "grow" starts from: 0 when opening, the old height when swapping.
+  const growFromRef = useRef(0);
+  // Lets a callback from an interrupted transition recognise that it is out of date.
+  const tokenRef = useRef(0);
 
-  // Close (or swap) smoothly: collapse the panel first, then change what it shows.
-  useEffect(() => {
+  useEffect(() => () => stopAll(running), [running]);
+
+  const transitionTo = (next: GameId | null) => {
     const panel = panelRef.current;
-    if (openId === shownId || !panel) return;
-    if (shownId === null || prefersReducedMotion()) {
-      setShownId(openId);
+    const content = contentRef.current;
+    const token = (tokenRef.current += 1);
+    const shown = shownRef.current;
+    stopAll(running);
+
+    if (!panel || prefersReducedMotion()) {
+      if (panel) panel.style.height = next ? "auto" : "0px";
+      growFromRef.current = 0;
+      setShownId(next);
       return;
     }
-    const collapse = animate(panel, {
-      height: [panel.offsetHeight, 0],
-      opacity: [1, 0],
-      duration: openId ? 320 : 480,
-      ease: "inOutQuad",
-      onComplete: () => setShownId(openId),
-    });
-    return () => {
-      collapse.pause();
-    };
-  }, [openId, shownId]);
 
-  // Open: grow the panel to fit, then bring the demo's pieces in one after another.
+    // Wherever the panel is right now (possibly halfway through an earlier animation) is where
+    // the next movement starts from, so nothing ever jumps.
+    const from = panel.getBoundingClientRect().height;
+    const stillCurrent = () => tokenRef.current === token;
+
+    if (next === shown) {
+      if (next === null || !content) return;
+      // Chosen again while its swap or close was still under way: bring it back.
+      panel.style.height = `${from}px`;
+      running.push(
+        animate(content, { opacity: 1, duration: 200, ease: "outQuad" }),
+        animate(panel, {
+          height: content.offsetHeight,
+          duration: 350,
+          ease: "outExpo",
+          onComplete: () => {
+            if (stillCurrent()) panel.style.height = "auto";
+          },
+        }),
+      );
+      return;
+    }
+
+    if (shown === null) {
+      growFromRef.current = 0;
+      setShownId(next);
+      return;
+    }
+
+    panel.style.height = `${from}px`;
+    if (next === null) {
+      // Close: fade the demo while the panel folds away.
+      if (content) running.push(animate(content, { opacity: 0, duration: 220, ease: "outQuad" }));
+      running.push(
+        animate(panel, {
+          height: 0,
+          duration: 520,
+          ease: "inOutQuart",
+          onComplete: () => {
+            if (stillCurrent()) setShownId(null);
+          },
+        }),
+      );
+      return;
+    }
+
+    // Swap: fade the old demo out, then the panel resizes straight to the new demo's height.
+    growFromRef.current = from;
+    if (!content) {
+      setShownId(next);
+      return;
+    }
+    running.push(
+      animate(content, {
+        opacity: 0,
+        duration: 160,
+        ease: "outQuad",
+        onComplete: () => {
+          if (stillCurrent()) setShownId(next);
+        },
+      }),
+    );
+  };
+
+  // Whenever a new demo appears: grow (or resize) the panel to fit it, then bring in its pieces.
   useLayoutEffect(() => {
+    shownRef.current = shownId;
     const panel = panelRef.current;
     const content = contentRef.current;
     if (!panel) return;
@@ -137,38 +213,56 @@ export function LandingGames({ demos }: { demos: Record<GameId, ReactNode> }) {
     }
     if (prefersReducedMotion()) {
       panel.style.height = "auto";
-      panel.style.opacity = "1";
       return;
     }
+
+    const token = tokenRef.current;
+    const from = growFromRef.current;
+    growFromRef.current = 0;
     const target = content.offsetHeight;
-    animate(panel, {
-      height: [0, target],
-      opacity: [0, 1],
-      duration: 700,
-      ease: "outExpo",
-      onComplete: () => {
-        panel.style.height = "auto";
-      },
+    const pieces = Array.from(content.querySelectorAll<HTMLElement>(":scope > * > *"));
+    // Hidden before the first paint, so nothing flashes at full strength and then fades in.
+    pieces.forEach((piece) => {
+      piece.style.opacity = "0";
     });
-    animate(content.querySelectorAll(":scope > * > *"), {
-      opacity: [0, 1],
-      y: [28, 0],
-      duration: 800,
-      delay: stagger(90, { start: 120 }),
-      ease: "outExpo",
-    });
-    const top = panel.getBoundingClientRect().top;
-    if (top > window.innerHeight * 0.75) {
-      window.scrollBy({ top: top - window.innerHeight * 0.3, behavior: "smooth" });
+
+    panel.style.height = `${from}px`;
+    running.push(
+      animate(panel, {
+        height: target,
+        duration: from === 0 ? 650 : 420,
+        ease: "outExpo",
+        onComplete: () => {
+          if (tokenRef.current === token) panel.style.height = "auto";
+        },
+      }),
+      animate(pieces, {
+        opacity: [0, 1],
+        y: [24, 0],
+        duration: 700,
+        delay: stagger(80, { start: 100 }),
+        ease: "outExpo",
+      }),
+    );
+
+    // Only when opening from closed: bring the panel into view if it opens below the fold.
+    if (from === 0) {
+      const top = panel.getBoundingClientRect().top;
+      if (top > window.innerHeight * 0.75) {
+        window.scrollBy({ top: top - window.innerHeight * 0.3, behavior: "smooth" });
+      }
     }
-  }, [shownId]);
+  }, [shownId, running]);
 
   const choose = (id: GameId) => {
     const card = cardRefs.current[id];
     if (card && !prefersReducedMotion()) {
       animate(card, { scale: [1, 0.96, 1], duration: 420, ease: "outBack" });
     }
-    setOpenId((current) => (current === id ? null : id));
+    const next = targetRef.current === id ? null : id;
+    targetRef.current = next;
+    setOpenId(next);
+    transitionTo(next);
   };
 
   return (
@@ -234,7 +328,7 @@ export function LandingGames({ demos }: { demos: Record<GameId, ReactNode> }) {
         style={{ height: 0 }}
       >
         {shownId ? (
-          <div className="pt-10" ref={contentRef}>
+          <div className="pt-10" key={shownId} ref={contentRef}>
             {demos[shownId]}
           </div>
         ) : null}
